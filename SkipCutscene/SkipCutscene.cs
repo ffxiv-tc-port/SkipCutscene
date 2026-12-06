@@ -143,6 +143,8 @@ public class SkipCutscene : IDalamudPlugin
         {
             _log.Information(
                 "[SkipCutscene] 找不到任何 IsPlayCutscene 的特徵碼,已停用以保護遊戲——可能是遊戲改版。");
+            if (_config.IsEnabled)
+                NotifyLoadDegraded(CountEffective(true));
             RegisterCommand();
             return;
         }
@@ -157,16 +159,7 @@ public class SkipCutscene : IDalamudPlugin
             var counts = SetEnabled(true);
             var active = CountEffective(true);
             LogCounts("載入時套用", counts, active);
-
-            // 全部失效時 /sc 會報錯;登入前印的訊息使用者不一定看得到,所以以 /sc 回應為主、這裡只補一次。
-            if (active > 0 && active < _functions.Length)
-            {
-                ChatGui.PrintError(string.Format(
-                    "Skip Cutscene: only {0}/{1} cutscene checks are active; some cutscenes will still play (game update? see the log for details)."
-                        .Loc(),
-                    active,
-                    _functions.Length));
-            }
+            NotifyLoadDegraded(active);
         }
 
         RegisterCommand();
@@ -204,6 +197,44 @@ public class SkipCutscene : IDalamudPlugin
     [PluginService] public ICommandManager CommandManager { get; private set; }
 
     [PluginService] public IChatGui ChatGui { get; private set; }
+
+    /// <summary>設定為啟用時,載入當下生效數不足就在聊天欄提示一次;只讀狀態、不寫記憶體。</summary>
+    private void NotifyLoadDegraded(int active)
+    {
+        // 登入前印的訊息使用者不一定看得到,所以以 /sc 回應為主、這裡只補一次。
+        if (active >= _functions.Length)
+            return;
+
+        if (active > 0)
+        {
+            ChatGui.PrintError(string.Format(
+                "Skip Cutscene: only {0}/{1} cutscene checks are active; some cutscenes will still play (game update? see the log for details)."
+                    .Loc(),
+                active,
+                _functions.Length));
+            return;
+        }
+
+        ChatGui.PrintError(
+            "Skip Cutscene: none of the three cutscene checks are active (game update?); previously viewed cutscenes will play as usual."
+                .Loc());
+        PrintInactiveReasons(true);
+    }
+
+    /// <summary>逐一印出不在 <paramref name="isEnable" /> 狀態的函式與原因。</summary>
+    private void PrintInactiveReasons(bool isEnable)
+    {
+        foreach (var fn in _functions)
+        {
+            if (IsEffective(fn, isEnable))
+                continue;
+
+            var template = isEnable
+                ? "Skip Cutscene: {0} is not active ({1}); cutscenes it decides will still play."
+                : "Skip Cutscene: {0} could not be restored ({1}); restart the game to fully revert.";
+            ChatGui.PrintError(string.Format(template.Loc(), fn.Name, FaultText(fn.Fault)));
+        }
+    }
 
     /// <summary>對每個已武裝的函式套用 / 還原 patch,回傳逐道閘門的計數。</summary>
     private PatchCounts SetEnabled(bool isEnable)
@@ -460,15 +491,6 @@ public class SkipCutscene : IDalamudPlugin
             effective,
             _functions.Length));
 
-        foreach (var fn in _functions)
-        {
-            if (IsEffective(fn, desired))
-                continue;
-
-            var template = desired
-                ? "Skip Cutscene: {0} is not active ({1}); cutscenes it decides will still play."
-                : "Skip Cutscene: {0} could not be restored ({1}); restart the game to fully revert.";
-            ChatGui.PrintError(string.Format(template.Loc(), fn.Name, FaultText(fn.Fault)));
-        }
+        PrintInactiveReasons(desired);
     }
 }
