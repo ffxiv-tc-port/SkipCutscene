@@ -9,11 +9,11 @@ using Dalamud.Plugin.Services;
 
 namespace SkipCutscene;
 
-// 本檔假設與契約:建構子（含載入時套用）跑在背景執行緒（manifest 沒開 LoadSync）⇒ 依賴兩個前提:
-//   WriteProcessMemory 寫 2 位元組對執行中的執行緒不撕裂、三個 IsPlayCutscene 只在主執行緒被呼叫。
+// 本檔假設與契約:建構子跑在背景執行緒（manifest 沒開 LoadSync）,只解析與讀回;載入時套用排到框架執行緒,
+//   回呼在 _sync 鎖內自判已卸載與設定。前提:三個 IsPlayCutscene 只在主執行緒被呼叫（寫入因而不撞執行中的指令）。
 //   8 道閘門都不跨 64 位元組快取行;改版換位址或偏移要重算。
-// 還原（Dispose）由 Dalamud 排到框架執行緒（CanUnloadAsync=false）;Dalamud 關閉時例外、可能就地執行。
-//   不可開 CanUnloadAsync、不可把還原方向的寫入搬到背景執行緒。
+// 還原（Dispose）由 Dalamud 排到框架執行緒（CanUnloadAsync=false）;Dalamud 關閉時例外、可能就地執行（_sync 排除重疊）。
+//   不可開 CanUnloadAsync、不可把套用或還原方向的寫入搬到背景執行緒。
 
 public class SkipCutscene : IDalamudPlugin
 {
@@ -122,6 +122,10 @@ public class SkipCutscene : IDalamudPlugin
     private readonly Config _config;
     private readonly IPluginLog _log;
 
+    // 所有記憶體寫入與 _disposed 都在這把鎖內;平常只有框架執行緒會拿,只為 Dalamud 關閉時就地 Dispose 的例外。
+    private readonly object _sync = new();
+    private bool _disposed;
+
     private bool _commandRegistered;
 
     public SkipCutscene(IPluginLog pluginLog)
@@ -155,14 +159,33 @@ public class SkipCutscene : IDalamudPlugin
             _functions.Length);
 
         if (_config.IsEnabled)
-        {
-            var counts = SetEnabled(true);
-            var active = CountEffective(true);
-            LogCounts("載入時套用", counts, active);
-            NotifyLoadDegraded(active);
-        }
+            _ = Framework.RunOnFrameworkThread(ApplyOnLoad);
 
         RegisterCommand();
+    }
+
+    /// <summary>載入時套用;只在框架執行緒跑。卸載後或 /sc 已先停用就不寫。</summary>
+    private void ApplyOnLoad()
+    {
+        try
+        {
+            int active;
+            lock (_sync)
+            {
+                if (_disposed || !_config.IsEnabled)
+                    return;
+
+                var counts = SetEnabled(true);
+                active = CountEffective(true);
+                LogCounts("載入時套用", counts, active);
+            }
+
+            NotifyLoadDegraded(active);
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "[SkipCutscene] 載入時套用失敗。");
+        }
     }
 
     public void Dispose()
@@ -175,7 +198,13 @@ public class SkipCutscene : IDalamudPlugin
 
         // 還原路徑同樣要驗:SetEnabled(false) 內部先確認每道閘門現場是「原始」或
         // 「我們寫進去的 90 90」兩者之一,不符就整個函式放棄 —— 絕不盲寫回去。
-        var counts = SetEnabled(false);
+        PatchCounts counts;
+        lock (_sync)
+        {
+            _disposed = true;
+            counts = SetEnabled(false);
+        }
+
         LogCounts("卸載還原", counts, CountEffective(false));
 
         if (_functions.Any(f => f.Applied))
@@ -197,6 +226,8 @@ public class SkipCutscene : IDalamudPlugin
     [PluginService] public ICommandManager CommandManager { get; private set; }
 
     [PluginService] public IChatGui ChatGui { get; private set; }
+
+    [PluginService] public IFramework Framework { get; private set; }
 
     /// <summary>設定為啟用時,載入當下生效數不足就在聊天欄提示一次;只讀狀態、不寫記憶體。</summary>
     private void NotifyLoadDegraded(int active)
@@ -468,8 +499,17 @@ public class SkipCutscene : IDalamudPlugin
         }
 
         var desired = !_config.IsEnabled;
-        var counts = SetEnabled(desired);
-        var effective = CountEffective(desired);
+        PatchCounts counts;
+        int effective;
+        lock (_sync)
+        {
+            if (_disposed)
+                return;
+
+            counts = SetEnabled(desired);
+            effective = CountEffective(desired);
+        }
+
         LogCounts(desired ? "/sc 套用" : "/sc 還原", counts, effective);
 
         // SetEnabled 可能在這一刻才發現現場對不上而解除所有函式的武裝 —— 那就不要謊報成功。
