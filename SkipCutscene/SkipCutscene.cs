@@ -9,13 +9,19 @@ using Dalamud.Plugin.Services;
 
 namespace SkipCutscene;
 
+// 本檔假設與契約:建構子（含載入時套用）跑在背景執行緒（manifest 沒開 LoadSync）⇒ 依賴兩個前提:
+//   WriteProcessMemory 寫 2 位元組對執行中的執行緒不撕裂、三個 IsPlayCutscene 只在主執行緒被呼叫。
+//   8 道閘門都不跨 64 位元組快取行;改版換位址或偏移要重算。
+// 還原（Dispose）由 Dalamud 排到框架執行緒（CanUnloadAsync=false）;Dalamud 關閉時例外、可能就地執行。
+//   不可開 CanUnloadAsync、不可把還原方向的寫入搬到背景執行緒。
+
 public class SkipCutscene : IDalamudPlugin
 {
     // ── 為什麼是「三個函式 × 每函式多道閘門」 ──────────────────────────────
-    // 台服有三個內容完全一樣、名字都叫 "IsPlayCutscene" 的取值器,分屬 cutscene/event director 子系統的
-    // 三個 script 類別。不同導演型別的過場分派到不同實作 —— 只 patch 其中一個會漏掉走另外兩個的過場。
-    // 每個取值器回傳的 bl 預設 = 1(「播放此過場」),函式體裡若干道條件跳躍一成立就短路到 epilogue、維持 bl=1;
-    // 本外掛把這些閘門 NOP 掉,讓後面「這個過場該不該略過」的逐過場判定得以生效。
+    // 遊戲有三個都叫 "IsPlayCutscene" 的取值器,不同導演型別的過場分派到不同實作,只 patch 一個會漏掉另外兩個。
+    // 三者前導不同(A、B 的 G1 前導不同,C 沒有 G1);回傳的 bl 預設 1(播放),閘門一成立就短路到結尾、照播。
+    // 閘門 NOP 掉後流程一律走到 IsCutsceneSeen:看過就不播、沒看過照播。G2／G3 讀的是遊戲設定
+    // CutsceneSkipIsContents(「自動跳過已經看過一次的任務內過場動畫」)⇒ 套用後該設定不論開關都不再影響。
 
     // 🔴 為什麼用「函式錨 + 固定偏移」而不是「每道閘門一條特徵碼」:三個函式的閘門群位元組完全相同,
     //   唯一能區分的是各函式專屬的前導碼。所以每個函式用一條落在專屬前導碼的錨特徵碼
@@ -26,8 +32,8 @@ public class SkipCutscene : IDalamudPlugin
     //   所以即使上一次載入沒還原乾淨(閘門停在 90 90),重載時錨照樣命中,
     //   讀回比對再把 90 90 認成「已 patch」而不誤報。
 
-    // 一道閘門 = 一個 2-byte 條件跳躍。NOP 後等長(90 90),不引入任何新的
-    // 記憶體解參考,語意上只是讓後面的逐過場判定得以執行。
+    // 一道閘門 = 一個 2-byte 條件跳躍,NOP 後等長(90 90)。不讀新的記憶體位置:
+    // G3 拿掉後 G2 讀的 +0x20 與原碼已讀的 +0x18 在同一格設定項裡。
     private sealed class Gate(string label, int offset, byte[] original)
     {
         public string Label { get; } = label;
@@ -40,6 +46,31 @@ public class SkipCutscene : IDalamudPlugin
 
         /// <summary>解析後的絕對位址 = 錨 + Offset。</summary>
         public nint Address { get; set; }
+    }
+
+    /// <summary>函式不在作用中的原因;只用來回報,不影響寫入判斷。</summary>
+    private enum FunctionFault
+    {
+        None,
+        AnchorNotFound,
+        SiteMismatch,
+        WriteFailed,
+    }
+
+    private enum WriteResult
+    {
+        AlreadyTarget,
+        Written,
+        Failed,
+    }
+
+    /// <summary>一次套用／還原的逐道閘門計數,只寫進 log。</summary>
+    private sealed class PatchCounts
+    {
+        public int Written;
+        public int AlreadyTarget;
+        public int Failed;
+        public int SkippedFunctions;
     }
 
     // 一個函式 = 一個 IsPlayCutscene 取值器;錨特徵碼 + 它底下的所有閘門。
@@ -56,6 +87,8 @@ public class SkipCutscene : IDalamudPlugin
 
         /// <summary>我們相信這個函式的 patch 目前套用中(只用來誠實回報殘留狀態)。</summary>
         public bool Applied { get; set; }
+
+        public FunctionFault Fault { get; set; }
     }
 
     // patch 內容:把 2-byte 條件跳躍換成兩個 nop。所有閘門共用。
@@ -120,7 +153,21 @@ public class SkipCutscene : IDalamudPlugin
             _functions.Length);
 
         if (_config.IsEnabled)
-            SetEnabled(true);
+        {
+            var counts = SetEnabled(true);
+            var active = CountEffective(true);
+            LogCounts("載入時套用", counts, active);
+
+            // 全部失效時 /sc 會報錯;登入前印的訊息使用者不一定看得到,所以以 /sc 回應為主、這裡只補一次。
+            if (active > 0 && active < _functions.Length)
+            {
+                ChatGui.PrintError(string.Format(
+                    "Skip Cutscene: only {0}/{1} cutscene checks are active; some cutscenes will still play (game update? see the log for details)."
+                        .Loc(),
+                    active,
+                    _functions.Length));
+            }
+        }
 
         RegisterCommand();
     }
@@ -135,7 +182,8 @@ public class SkipCutscene : IDalamudPlugin
 
         // 還原路徑同樣要驗:SetEnabled(false) 內部先確認每道閘門現場是「原始」或
         // 「我們寫進去的 90 90」兩者之一,不符就整個函式放棄 —— 絕不盲寫回去。
-        SetEnabled(false);
+        var counts = SetEnabled(false);
+        LogCounts("卸載還原", counts, CountEffective(false));
 
         if (_functions.Any(f => f.Applied))
         {
@@ -157,11 +205,35 @@ public class SkipCutscene : IDalamudPlugin
 
     [PluginService] public IChatGui ChatGui { get; private set; }
 
-    /// <summary>對每個已武裝的函式套用 / 還原 patch。</summary>
-    public void SetEnabled(bool isEnable)
+    /// <summary>對每個已武裝的函式套用 / 還原 patch,回傳逐道閘門的計數。</summary>
+    private PatchCounts SetEnabled(bool isEnable)
     {
+        var counts = new PatchCounts();
         foreach (var fn in _functions)
-            SetFunctionEnabled(fn, isEnable);
+            SetFunctionEnabled(fn, isEnable, counts);
+        return counts;
+    }
+
+    /// <summary>
+    ///     套用方向:已武裝且確認已套用的函式數。還原方向:我們不認為還有 patch 殘留的函式數
+    ///     (從未武裝的函式本來就沒寫過,算已還原)。
+    /// </summary>
+    private int CountEffective(bool isEnable) =>
+        isEnable ? _functions.Count(f => f.Armed && f.Applied) : _functions.Count(f => !f.Applied);
+
+    private bool IsEffective(FunctionPatch fn, bool isEnable) => isEnable ? fn.Armed && fn.Applied : !fn.Applied;
+
+    private void LogCounts(string action, PatchCounts counts, int effective)
+    {
+        _log.Information(
+            "[SkipCutscene] {0}:寫入 {1}、已是目標 {2}、失敗 {3} 道閘門,略過 {4} 個函式;生效 {5}/{6}。",
+            action,
+            counts.Written,
+            counts.AlreadyTarget,
+            counts.Failed,
+            counts.SkippedFunctions,
+            effective,
+            _functions.Length);
     }
 
     private void ResolveFunction(FunctionPatch fn, long moduleBase)
@@ -170,6 +242,7 @@ public class SkipCutscene : IDalamudPlugin
         // 才能把「特徵碼斷了」變成一行看得到的 Information 而不是建構子直接爆掉。
         if (!SigScanner.TryScanText(fn.AnchorSig, out var anchor))
         {
+            fn.Fault = FunctionFault.AnchorNotFound;
             _log.Information("[SkipCutscene] {0} 錨特徵碼找不到,略過此函式(可能是遊戲改版)。", fn.Name);
             return;
         }
@@ -186,7 +259,11 @@ public class SkipCutscene : IDalamudPlugin
         {
             gate.Address = anchor + gate.Offset;
             if (!TryReadSite(fn.Name, gate, out var current))
+            {
+                fn.Fault = FunctionFault.SiteMismatch;
                 return;
+            }
+
             if (!BytesEqual(current, Nop2))
                 allAlreadyPatched = false;
         }
@@ -200,9 +277,13 @@ public class SkipCutscene : IDalamudPlugin
         _log.Information("[SkipCutscene] {0} 全部 {1} 道閘門與預期相符,可用。", fn.Name, fn.Gates.Length);
     }
 
-    private void SetFunctionEnabled(FunctionPatch fn, bool isEnable)
+    private void SetFunctionEnabled(FunctionPatch fn, bool isEnable, PatchCounts counts)
     {
-        if (!fn.Armed) return;
+        if (!fn.Armed)
+        {
+            counts.SkippedFunctions++;
+            return;
+        }
 
         // 第一階段:這個函式的每一道閘門全部驗過才動手。半套 patch(一道改了一道
         // 沒改)會留下我們自己也還原不回去的狀態,所以只要有一道對不上,一個 byte
@@ -214,6 +295,8 @@ public class SkipCutscene : IDalamudPlugin
                 continue;
 
             fn.Armed = false;
+            fn.Fault = FunctionFault.SiteMismatch;
+            counts.SkippedFunctions++;
             _log.Information(
                 "[SkipCutscene] {0} 目標指令與預期不符,已停用此函式以保護遊戲——可能是遊戲改版。",
                 fn.Name);
@@ -225,12 +308,30 @@ public class SkipCutscene : IDalamudPlugin
         for (var i = 0; i < fn.Gates.Length; i++)
         {
             var desired = isEnable ? Nop2 : fn.Gates[i].Original;
-            if (!WriteSite(fn.Name, fn.Gates[i], currents[i], desired))
-                allWritten = false;
+            switch (WriteSite(fn.Name, fn.Gates[i], currents[i], desired))
+            {
+                case WriteResult.AlreadyTarget:
+                    counts.AlreadyTarget++;
+                    break;
+                case WriteResult.Written:
+                    counts.Written++;
+                    break;
+                default:
+                    counts.Failed++;
+                    allWritten = false;
+                    break;
+            }
         }
 
         if (allWritten)
+        {
             fn.Applied = isEnable;
+            fn.Fault = FunctionFault.None;
+        }
+        else
+        {
+            fn.Fault = FunctionFault.WriteFailed;
+        }
     }
 
     private void RegisterCommand()
@@ -285,22 +386,22 @@ public class SkipCutscene : IDalamudPlugin
 
     /// <summary>
     ///     把 <paramref name="desired" /> 寫進去。現場已經是目標值就不重複寫。
-    ///     回傳「現場現在確實等於 desired」。
+    ///     Failed 以外的結果都表示「現場現在確實等於 desired」。
     /// </summary>
-    private bool WriteSite(string fnName, Gate gate, byte[] current, byte[] desired)
+    private WriteResult WriteSite(string fnName, Gate gate, byte[] current, byte[] desired)
     {
         if (BytesEqual(current, desired))
-            return true;
+            return WriteResult.AlreadyTarget;
 
         if (SafeMemory.WriteBytes(gate.Address, desired))
-            return true;
+            return WriteResult.Written;
 
         _log.Information(
             "[SkipCutscene] {0}/{1} 寫入失敗(位址 {2},WriteProcessMemory 回 false)。",
             fnName,
             gate.Label,
             gate.Address.ToInt64().ToString("X"));
-        return false;
+        return WriteResult.Failed;
     }
 
     private static bool BytesEqual(byte[] a, byte[] b)
@@ -316,6 +417,13 @@ public class SkipCutscene : IDalamudPlugin
 
     private static string Hex(byte[] bytes) => BitConverter.ToString(bytes).Replace('-', ' ');
 
+    private static string FaultText(FunctionFault fault) => fault switch
+    {
+        FunctionFault.AnchorNotFound => "signature not found".Loc(),
+        FunctionFault.WriteFailed => "memory write failed".Loc(),
+        _ => "target instructions do not match".Loc(),
+    };
+
     private void OnCommand(string command, string arguments)
     {
         if (!string.Equals(command, "/sc", StringComparison.OrdinalIgnoreCase)) return;
@@ -329,7 +437,9 @@ public class SkipCutscene : IDalamudPlugin
         }
 
         var desired = !_config.IsEnabled;
-        SetEnabled(desired);
+        var counts = SetEnabled(desired);
+        var effective = CountEffective(desired);
+        LogCounts(desired ? "/sc 套用" : "/sc 還原", counts, effective);
 
         // SetEnabled 可能在這一刻才發現現場對不上而解除所有函式的武裝 —— 那就不要謊報成功。
         if (_functions.All(f => !f.Armed))
@@ -342,6 +452,23 @@ public class SkipCutscene : IDalamudPlugin
 
         _config.IsEnabled = desired;
         Interface.SavePluginConfig(_config);
-        ChatGui.Print(desired ? "Skip Cutscene: Enabled".Loc() : "Skip Cutscene: Disabled".Loc());
+
+        ChatGui.Print(string.Format(
+            desired
+                ? "Skip Cutscene: Enabled ({0}/{1} cutscene checks active)".Loc()
+                : "Skip Cutscene: Disabled ({0}/{1} cutscene checks restored)".Loc(),
+            effective,
+            _functions.Length));
+
+        foreach (var fn in _functions)
+        {
+            if (IsEffective(fn, desired))
+                continue;
+
+            var template = desired
+                ? "Skip Cutscene: {0} is not active ({1}); cutscenes it decides will still play."
+                : "Skip Cutscene: {0} could not be restored ({1}); restart the game to fully revert.";
+            ChatGui.PrintError(string.Format(template.Loc(), fn.Name, FaultText(fn.Fault)));
+        }
     }
 }
